@@ -8,6 +8,9 @@ from time import sleep
 from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
+from hmac import compare_digest
+from math import isfinite
+
 import frappe
 import requests
 from csf_tz.csf_tz.doctype.csf_api_response_log.csf_api_response_log import add_log
@@ -18,6 +21,30 @@ from frappe.utils.background_jobs import enqueue
 from frappe.utils.password import get_decrypted_password
 
 CALLBACK_METHOD = "edu_tz.edu_tz.nmb.api.receive_callback"
+
+
+def require_nmb_authentication():
+	"""Fail closed unless the bank (or trusted gateway) supplies the inbound secret."""
+	expected = frappe.conf.get("nmb_inbound_secret")
+	provided = frappe.request.headers.get("X-NMB-Webhook-Secret", "")
+	if (
+		not isinstance(expected, str)
+		or len(expected) < 32
+		or not compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
+	):
+		frappe.throw(_("Unauthorized NMB request"), frappe.PermissionError)
+
+
+def validate_callback_token(doc_info, token):
+	if not doc_info or not doc_info.get("name") or not isinstance(token, str) or not token:
+		frappe.throw(_("Invalid NMB callback"), frappe.PermissionError)
+	if not frappe.get_value("Company", doc_info["company"], "send_fee_details_to_bank"):
+		frappe.throw(_("Invalid NMB callback"), frappe.PermissionError)
+	expected = frappe.get_value(doc_info["doctype"], doc_info["name"], "callback_token")
+	if not isinstance(expected, str) or not expected or not compare_digest(
+		expected.encode("utf-8"), token.encode("utf-8")
+	):
+		frappe.throw(_("Invalid NMB callback"), frappe.PermissionError)
 
 
 class ToObject:
@@ -157,14 +184,20 @@ def invoice_submission(doc: Any = None, method: Any = None, fees_name: Any = Non
 	send_nmb("invoice_submission", data, doc.company)
 
 
-# nosemgrep: guest-whitelisted-method -- NMB posts payment callbacks unauthenticated
+# nosemgrep: guest-whitelisted-method -- NMB uses independently authenticated webhook requests
 @frappe.whitelist(allow_guest=True)
 def receive_callback(*args, **kwargs):
+	require_nmb_authentication()
 	r = frappe.request
-	url = url_fix(r.url.replace("+", " "))
 	message = parse_request_body(r.get_data())
-	parsed_url = urlparse(url)
-	message["fees_token"] = parsed_url[4][6:]
+	message = {key: value for key, value in message.items() if key in (
+		"reference", "timestamp", "receipt", "amount", "customer_name", "account_number", "token", "channel"
+	)}
+	message["fees_token"] = r.args.get("token", "")
+	validate_callback_token(get_fee_info(message.get("reference")), message["fees_token"])
+	amount = flt(message.get("amount"))
+	if not isfinite(amount) or amount <= 0:
+		frappe.throw(_("Invalid NMB payment amount"))
 	message["doctype"] = "NMB Callback"
 	nmb_doc = frappe.get_doc(message)
 
@@ -180,6 +213,7 @@ def receive_callback(*args, **kwargs):
 		queue="short",
 		timeout=10000,
 		is_async=True,
+		enqueue_after_commit=True,
 		kwargs=nmb_doc,
 	)
 
@@ -194,6 +228,7 @@ def parse_request_body(body: bytes) -> dict:
 def make_payment_entry(method="callback", **kwargs):
 	for nmb_doc in kwargs.values():
 		doc_info = get_fee_info(nmb_doc.reference)
+		validate_callback_token(doc_info, nmb_doc.fees_token)
 		nmb_amount = flt(nmb_doc.amount)
 		frappe.flags.ignore_account_permission = True
 		if doc_info["doctype"] == "Fees":
@@ -205,8 +240,6 @@ def make_payment_entry(method="callback", **kwargs):
 
 		elif doc_info["doctype"] == "Student Applicant Fees":
 			doc = frappe.get_doc("Student Applicant Fees", doc_info["name"])
-			if not doc.callback_token == nmb_doc.fees_token:
-				return
 			auto_approve_student_applicant(doc, nmb_doc)
 			return nmb_doc
 
@@ -306,12 +339,13 @@ def make_fees_payment_entry(fees_name, nmb_doc, nmb_amount):
 	payment_entry.submit()
 
 
-# nosemgrep: guest-whitelisted-method -- NMB validates references unauthenticated
+# nosemgrep: guest-whitelisted-method -- NMB uses independently authenticated webhook requests
 @frappe.whitelist(allow_guest=True)
 def receive_validate_reference(*args, **kwargs):
+	require_nmb_authentication()
 	message = parse_request_body(frappe.request.get_data())
-	doc_info = get_fee_info(message["reference"])
-	if not doc_info["name"]:
+	doc_info = get_fee_info(message.get("reference"))
+	if not doc_info.get("name") or not frappe.get_value("Company", doc_info["company"], "send_fee_details_to_bank"):
 		frappe.response["status"] = 0
 		frappe.response["description"] = "Not Exist"
 		return
@@ -394,7 +428,9 @@ def get_fee_info(bank_reference):
 
 @frappe.whitelist()
 def make_payment_entry_from_call(docname: Any):
+	frappe.only_for("System Manager")
 	nmb_doc = frappe.get_doc("NMB Callback", docname)
+	nmb_doc.check_permission("write")
 	make_payment_entry(method="frontend", kwargs=nmb_doc)
 
 
